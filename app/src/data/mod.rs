@@ -25,6 +25,7 @@ pub enum Msg {
     Calendar(Result<Vec<google::Event>, String>),
     Google(Result<String, String>),
     Media(Option<media::Media>),
+    Disks(Vec<sys::Disk>),
 }
 
 /// Canal de vuelta desde los hilos de trabajo: envía el dato y despierta el bucle de mensajes.

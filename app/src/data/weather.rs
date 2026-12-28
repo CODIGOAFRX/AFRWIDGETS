@@ -1,10 +1,11 @@
 //! Tiempo con Open-Meteo (gratis, sin clave).
 
+use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
 use super::http;
 
-#[derive(Clone, Debug, PartialEq)]
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct Day {
     /// Días desde 1970 (fecha local del sitio).
     pub days: i64,
@@ -14,7 +15,7 @@ pub struct Day {
     pub rain: u32,
 }
 
-#[derive(Clone, Debug, PartialEq)]
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct Weather {
     pub temp: f32,
     pub feels: f32,

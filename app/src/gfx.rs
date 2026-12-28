@@ -85,7 +85,6 @@ impl Font {
 
 pub const UI: &str = "Segoe UI Variable Text";
 pub const DISPLAY: &str = "Segoe UI Variable Display";
-pub const ICONS: &str = "Segoe Fluent Icons";
 /// Grotesca incrustada en el exe (Hanken Grotesk, licencia OFL): no depende de lo que tenga instalado el PC.
 pub const GROTESK: &str = "Hanken Grotesk";
 /// Relojes: Big Shoulders (alta y estrecha) e Inter Display, recortadas a cifras y dos puntos
@@ -107,7 +106,6 @@ pub struct Gfx {
     round: ID2D1StrokeStyle,
     typo: IDWriteTypography,
     dcrt: ID2D1DCRenderTarget,
-    icon_family: &'static str,
     private: Option<IDWriteFontCollection>,
 }
 
@@ -145,15 +143,13 @@ impl Gfx {
                 minLevel: D2D1_FEATURE_LEVEL_DEFAULT,
             };
             let dcrt = d2d.CreateDCRenderTarget(&props)?;
-            // Windows 11 trae Segoe Fluent Icons; Windows 10, Segoe MDL2 Assets (mismos códigos).
-            let icon_family = if font_exists(&dw, ICONS) { ICONS } else { "Segoe MDL2 Assets" };
             let private = private_fonts(&dw);
-            Ok(Gfx { d2d, dw, formats: RefCell::new(HashMap::new()), round, typo, dcrt, icon_family, private })
+            Ok(Gfx { d2d, dw, formats: RefCell::new(HashMap::new()), round, typo, dcrt, private })
         }
     }
 
     fn format(&self, f: Font) -> IDWriteTextFormat {
-        let family = if f.family == ICONS { self.icon_family } else { f.family };
+        let family = f.family;
         let key = (family.to_string(), f.weight, (f.size * 10.0) as u32);
         if let Some(t) = self.formats.borrow().get(&key) {
             return t.clone();
@@ -255,20 +251,6 @@ fn private_fonts(dw: &IDWriteFactory) -> Option<IDWriteFontCollection> {
         let set = builder.CreateFontSet().ok()?;
         let coll = f5.CreateFontCollectionFromFontSet(&set).ok()?;
         coll.cast().ok()
-    }
-}
-
-fn font_exists(dw: &IDWriteFactory, name: &str) -> bool {
-    unsafe {
-        let mut coll: Option<IDWriteFontCollection> = None;
-        if dw.GetSystemFontCollection(&mut coll, false).is_err() {
-            return false;
-        }
-        let Some(coll) = coll else { return false };
-        let mut idx = 0u32;
-        let mut exists = BOOL(0);
-        let n = HSTRING::from(name);
-        coll.FindFamilyName(&n, &mut idx, &mut exists).is_ok() && exists.as_bool()
     }
 }
 

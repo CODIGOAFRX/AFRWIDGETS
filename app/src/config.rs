@@ -116,3 +116,37 @@ impl Config {
         self.next_id
     }
 }
+
+/// Caché local en %APPDATA%\AFRWIDGETS\cache.json para pintar tiempo y calendario al instante al arrancar.
+#[derive(Serialize, Deserialize, Default, Clone)]
+pub struct Cache {
+    #[serde(default)]
+    pub lat: f64,
+    #[serde(default)]
+    pub lon: f64,
+    #[serde(default)]
+    pub weather: Option<crate::data::weather::Weather>,
+    #[serde(default)]
+    pub events: Vec<crate::data::google::Event>,
+}
+
+impl Cache {
+    pub fn load() -> Cache {
+        let p = dir().join("cache.json");
+        std::fs::read_to_string(&p)
+            .ok()
+            .and_then(|s| serde_json::from_str(&s).ok())
+            .unwrap_or_default()
+    }
+
+    pub fn save(&self) {
+        let d = dir();
+        let _ = std::fs::create_dir_all(&d);
+        if let Ok(s) = serde_json::to_string(self) {
+            let tmp = d.join("cache.json.tmp");
+            if std::fs::write(&tmp, s).is_ok() {
+                let _ = std::fs::rename(&tmp, d.join("cache.json"));
+            }
+        }
+    }
+}

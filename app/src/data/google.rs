@@ -5,6 +5,7 @@ use std::io::{Read, Write};
 use std::net::TcpListener;
 use std::time::{Duration, Instant};
 
+use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use windows::core::*;
 use windows::Win32::UI::Shell::ShellExecuteW;
@@ -15,7 +16,7 @@ use crate::time;
 
 const SCOPE: &str = "https://www.googleapis.com/auth/calendar.readonly";
 
-#[derive(Clone, Debug, PartialEq)]
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct Event {
     pub title: String,
     pub start: i64,
@@ -161,9 +162,12 @@ pub fn fetch(c: &Creds, refresh: &str) -> std::result::Result<Vec<Event>, String
     let token = access_token(c, refresh)?;
     let auth = format!("Bearer {token}");
     let hdr = [("Authorization", auth.as_str())];
-    let list = http::get(
-        "https://www.googleapis.com/calendar/v3/users/me/calendarList?minAccessRole=reader&fields=items(id,backgroundColor,selected,primary)",
+    let api = http::Client::new("www.googleapis.com")?;
+    let list = api.request(
+        "GET",
+        "/calendar/v3/users/me/calendarList?minAccessRole=reader&fields=items(id,backgroundColor,selected,primary)",
         &hdr,
+        None,
     )?;
     if list.status == 401 {
         return Err("REAUTH".into());
@@ -172,37 +176,68 @@ pub fn fetch(c: &Creds, refresh: &str) -> std::result::Result<Vec<Event>, String
     let now = time::now();
     let t0 = time::local_midnight_unix(now.y, now.mo, 1, now.offset);
     let t1 = t0 + 62 * 86400;
-    let mut out = Vec::new();
+    let tmin = http::encode(&time::rfc3339_utc(t0));
+    let tmax = http::encode(&time::rfc3339_utc(t1));
     let items = lv["items"].as_array().cloned().unwrap_or_default();
-    for cal in items.iter().filter(|c| c["selected"].as_bool().unwrap_or(false) || c["primary"].as_bool().unwrap_or(false)).take(8) {
-        let id = cal["id"].as_str().unwrap_or("primary");
-        let color = hex_color(cal["backgroundColor"].as_str().unwrap_or("#4285F4"));
-        let url = format!(
-            "https://www.googleapis.com/calendar/v3/calendars/{}/events?singleEvents=true&orderBy=startTime&maxResults=120\
+    let cals: Vec<(String, u32)> = items
+        .iter()
+        .filter(|c| c["selected"].as_bool().unwrap_or(false) || c["primary"].as_bool().unwrap_or(false))
+        .take(8)
+        .map(|cal| {
+            (
+                cal["id"].as_str().unwrap_or("primary").to_string(),
+                hex_color(cal["backgroundColor"].as_str().unwrap_or("#4285F4")),
+            )
+        })
+        .collect();
+    let mut out = Vec::new();
+    // Peticiones en paralelo sobre la misma conexión HTTP/2 a googleapis.com.
+    std::thread::scope(|s| {
+        let handles: Vec<_> = cals
+            .iter()
+            .map(|(id, color)| {
+                let api = &api;
+                let tmin = &tmin;
+                let tmax = &tmax;
+                let hdr = &hdr;
+                let color = *color;
+                s.spawn(move || {
+                    let path = format!(
+                        "/calendar/v3/calendars/{}/events?singleEvents=true&orderBy=startTime&maxResults=120\
 &timeMin={}&timeMax={}&fields=items(summary,start,end,status)",
-            http::encode(id),
-            http::encode(&time::rfc3339_utc(t0)),
-            http::encode(&time::rfc3339_utc(t1))
-        );
-        let Ok(r) = http::get(&url, &hdr) else { continue };
-        let Ok(v) = serde_json::from_str::<Value>(&r.body) else { continue };
-        for e in v["items"].as_array().cloned().unwrap_or_default() {
-            if e["status"].as_str() == Some("cancelled") {
-                continue;
+                        http::encode(id),
+                        tmin,
+                        tmax
+                    );
+                    let mut evs = Vec::new();
+                    let Ok(r) = api.request("GET", &path, hdr, None) else { return evs };
+                    let Ok(v) = serde_json::from_str::<Value>(&r.body) else { return evs };
+                    for e in v["items"].as_array().cloned().unwrap_or_default() {
+                        if e["status"].as_str() == Some("cancelled") {
+                            continue;
+                        }
+                        let when = |k: &str| {
+                            e[k]["dateTime"].as_str().or(e[k]["date"].as_str()).and_then(|s| time::parse_rfc3339(s, now.offset))
+                        };
+                        let (Some((start, all_day)), Some((end, _))) = (when("start"), when("end")) else { continue };
+                        evs.push(Event {
+                            title: e["summary"].as_str().unwrap_or("(Sin título)").to_string(),
+                            start,
+                            end,
+                            all_day,
+                            color,
+                        });
+                    }
+                    evs
+                })
+            })
+            .collect();
+        for h in handles {
+            if let Ok(evs) = h.join() {
+                out.extend(evs);
             }
-            let when = |k: &str| {
-                e[k]["dateTime"].as_str().or(e[k]["date"].as_str()).and_then(|s| time::parse_rfc3339(s, now.offset))
-            };
-            let (Some((start, all_day)), Some((end, _))) = (when("start"), when("end")) else { continue };
-            out.push(Event {
-                title: e["summary"].as_str().unwrap_or("(Sin título)").to_string(),
-                start,
-                end,
-                all_day,
-                color,
-            });
         }
-    }
+    });
     out.sort_by_key(|e| (e.start, !e.all_day));
     Ok(out)
 }

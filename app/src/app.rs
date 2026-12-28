@@ -8,10 +8,13 @@ use std::sync::mpsc::{channel, Receiver, Sender};
 use serde_json::{json, Value};
 use windows::core::*;
 use windows::Win32::Foundation::*;
+use windows::Win32::Graphics::Dwm::{DwmGetWindowAttribute, DWMWA_CLOAKED};
 use windows::Win32::Graphics::Gdi::*;
+use windows::Win32::System::Com::{CoCreateInstance, CoInitializeEx, CLSCTX_INPROC_SERVER, COINIT_MULTITHREADED};
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::System::Registry::*;
 use windows::Win32::System::SystemInformation::GetSystemTime;
+use windows::Win32::System::TaskScheduler::*;
 use windows::Win32::System::Threading::GetCurrentProcessId;
 use windows::Win32::UI::Accessibility::{SetWinEventHook, HWINEVENTHOOK};
 use windows::Win32::UI::HiDpi::GetDpiForWindow;
@@ -19,7 +22,7 @@ use windows::Win32::UI::Input::KeyboardAndMouse::{ReleaseCapture, SetCapture};
 use windows::Win32::UI::Shell::*;
 use windows::Win32::UI::WindowsAndMessaging::*;
 
-use crate::config::{Config, WidgetCfg};
+use crate::config::{Cache, Config, WidgetCfg};
 use crate::data::{self, google, media, secure, sys, weather, CalState, Data, Msg, Waker, WM_APP_DATA};
 use crate::gfx::{Color, Gfx};
 use crate::theme::{self, Style, ThemeId, ACCENTS, THEMES};
@@ -29,9 +32,11 @@ use crate::widgets::{self, Action, Hit, Kind, KINDS};
 
 const WM_TRAY: u32 = WM_APP + 1;
 const TIMER: usize = 1;
+const ZORDER_TIMER: usize = 2;
+const TRAY_TIMER: usize = 3;
 const SITE: &str = "https://pedrogomez.dev/proyecto/afrwidgets";
 
-static DESKTOP_FRONT: AtomicBool = AtomicBool::new(false);
+static SYNCING_Z: AtomicBool = AtomicBool::new(false);
 
 struct Win {
     hwnd: HWND,
@@ -50,6 +55,7 @@ struct Drag {
 pub struct App {
     pub cfg: Config,
     pub data: Data,
+    cache: Cache,
     gfx: Gfx,
     main: HWND,
     wins: HashMap<u32, Win>,
@@ -58,12 +64,16 @@ pub struct App {
     cpu: sys::CpuSampler,
     net: sys::NetSampler,
     media_tx: Option<Sender<media::In>>,
-    weather_at: i64,
+    weather_next: i64,
+    weather_fails: u32,
     weather_busy: bool,
-    cal_at: i64,
+    cal_next: i64,
+    cal_fails: u32,
     cal_busy: bool,
     sys_at: i64,
     disk_at: i64,
+    disk_busy: bool,
+    tray_ok: bool,
     drag: Option<Drag>,
     accent: Color,
     icon: HICON,
@@ -115,21 +125,125 @@ pub fn style_for(w: &WidgetCfg, system: Color) -> Style {
 }
 
 const RUN_KEY: PCWSTR = w!("Software\\Microsoft\\Windows\\CurrentVersion\\Run");
+const TASK_NAME: &str = "AFRWIDGETS";
 
-fn autostart_enabled() -> bool {
+unsafe fn task_folder() -> Result<(ITaskService, ITaskFolder)> {
+    let svc: ITaskService = CoCreateInstance(&TaskScheduler, None, CLSCTX_INPROC_SERVER)?;
+    let empty = VARIANT::default();
+    svc.Connect(&empty, &empty, &empty, &empty)?;
+    let root = svc.GetFolder(&BSTR::from("\\"))?;
+    Ok((svc, root))
+}
+
+fn task_exists() -> bool {
+    unsafe { task_folder().and_then(|(_, root)| root.GetTask(&BSTR::from(TASK_NAME))).is_ok() }
+}
+
+/// Registra una tarea programada al iniciar sesión sin retardo ni permisos de administrador.
+/// Así Windows arranca los widgets al instante en lugar de dejarlos en la cola lenta de HKCU\...\Run.
+fn register_task(exe: &str) -> Result<()> {
+    unsafe {
+        let (svc, root) = task_folder()?;
+        let def = svc.NewTask(0)?;
+        let principal = def.Principal()?;
+        principal.SetLogonType(TASK_LOGON_INTERACTIVE_TOKEN)?;
+        principal.SetRunLevel(TASK_RUNLEVEL_LUA)?;
+        let user = svc.ConnectedUser().unwrap_or_default().to_string();
+        let domain = svc.ConnectedDomain().unwrap_or_default().to_string();
+        let full_user = if domain.is_empty() { user } else { format!("{domain}\\{user}") };
+        let triggers = def.Triggers()?;
+        let trigger = triggers.Create(TASK_TRIGGER_LOGON)?;
+        if let Ok(lt) = trigger.cast::<ILogonTrigger>() {
+            if !full_user.is_empty() {
+                let _ = lt.SetUserId(&BSTR::from(full_user));
+            }
+        }
+        let settings = def.Settings()?;
+        settings.SetDisallowStartIfOnBatteries(VARIANT_FALSE)?;
+        settings.SetStopIfGoingOnBatteries(VARIANT_FALSE)?;
+        settings.SetExecutionTimeLimit(&BSTR::from("PT0S"))?;
+        settings.SetPriority(4)?;
+        settings.SetMultipleInstances(TASK_INSTANCES_IGNORE_NEW)?;
+        let actions = def.Actions()?;
+        let action = actions.Create(TASK_ACTION_EXEC)?;
+        let exec: IExecAction = action.cast()?;
+        exec.SetPath(&BSTR::from(exe))?;
+        if let Some(dir) = std::path::Path::new(exe).parent().and_then(|p| p.to_str()) {
+            let _ = exec.SetWorkingDirectory(&BSTR::from(dir));
+        }
+        let empty = VARIANT::default();
+        root.RegisterTaskDefinition(
+            &BSTR::from(TASK_NAME),
+            &def,
+            TASK_CREATE_OR_UPDATE.0,
+            &empty,
+            &empty,
+            TASK_LOGON_INTERACTIVE_TOKEN,
+            &empty,
+        )?;
+        Ok(())
+    }
+}
+
+fn delete_task() {
+    unsafe {
+        if let Ok((_, root)) = task_folder() {
+            let _ = root.DeleteTask(&BSTR::from(TASK_NAME), 0);
+        }
+    }
+}
+
+fn run_key_enabled() -> bool {
     let mut size = 0u32;
     unsafe { RegGetValueW(HKEY_CURRENT_USER, RUN_KEY, w!("AFRWIDGETS"), RRF_RT_REG_SZ, None, None, Some(&mut size)).is_ok() }
+}
+
+fn autostart_enabled() -> bool {
+    task_exists() || run_key_enabled()
 }
 
 fn set_autostart(on: bool) {
     unsafe {
         if on {
             let exe = std::env::current_exe().map(|p| p.display().to_string()).unwrap_or_default();
-            let v: Vec<u16> = format!("\"{exe}\"").encode_utf16().chain([0]).collect();
-            let _ = RegSetKeyValueW(HKEY_CURRENT_USER, RUN_KEY, w!("AFRWIDGETS"), REG_SZ.0, Some(v.as_ptr() as *const _), (v.len() * 2) as u32);
+            if !exe.is_empty() && register_task(&exe).is_ok() {
+                // Quitamos la entrada lenta del registro para no arrancar dos veces.
+                let _ = RegDeleteKeyValueW(HKEY_CURRENT_USER, RUN_KEY, w!("AFRWIDGETS"));
+            } else {
+                let v: Vec<u16> = format!("\"{exe}\"").encode_utf16().chain([0]).collect();
+                let _ = RegSetKeyValueW(HKEY_CURRENT_USER, RUN_KEY, w!("AFRWIDGETS"), REG_SZ.0, Some(v.as_ptr() as *const _), (v.len() * 2) as u32);
+            }
         } else {
+            delete_task();
             let _ = RegDeleteKeyValueW(HKEY_CURRENT_USER, RUN_KEY, w!("AFRWIDGETS"));
         }
+    }
+}
+
+/// Migra en segundo plano el arranque lento del registro (`Run`) a la tarea programada instantánea.
+fn migrate_autostart_async() {
+    if !run_key_enabled() {
+        return;
+    }
+    let exe = std::env::current_exe().map(|p| p.display().to_string()).unwrap_or_default();
+    if exe.is_empty() {
+        return;
+    }
+    std::thread::spawn(move || unsafe {
+        let _ = CoInitializeEx(None, COINIT_MULTITHREADED);
+        if register_task(&exe).is_ok() {
+            let _ = RegDeleteKeyValueW(HKEY_CURRENT_USER, RUN_KEY, w!("AFRWIDGETS"));
+        }
+    });
+}
+
+fn retry_delay(fails: u32) -> i64 {
+    match fails {
+        0 | 1 => 3,
+        2 => 8,
+        3 => 20,
+        4 => 60,
+        _ => 5 * 60,
     }
 }
 
@@ -154,26 +268,33 @@ pub fn run() -> Result<()> {
         let gfx = Gfx::new()?;
         let icon = crate::icon_dib(&gfx, 32).map(|d| d.to_icon()).unwrap_or_default();
         let mut cfg = Config::load();
+        let cache = Cache::load();
         let mut data = Data::new();
         data.place = cfg.place.clone();
         data.lat = cfg.lat;
         data.lon = cfg.lon;
+        if (cache.lat - cfg.lat).abs() < 0.01 && (cache.lon - cfg.lon).abs() < 0.01 {
+            data.weather = cache.weather.clone();
+        }
         data.cal = if google::creds(&cfg.google_client_id, &cfg.google_client_secret).is_none() {
             CalState::NoCreds
         } else if cfg.google_token.is_empty() {
             CalState::Disconnected
         } else {
+            data.events = cache.events.clone();
             CalState::Ready
         };
-        data.disks = sys::disks();
-        data.battery = sys::battery();
         let first_run = cfg.widgets.is_empty() && !cfg.welcomed;
         if first_run {
             default_layout(&mut cfg);
         }
+        if cfg.widgets.iter().any(|w| widgets::meta(&w.kind).kind == Kind::Battery) {
+            data.battery = sys::battery();
+        }
         let app = App {
             cfg,
             data,
+            cache,
             gfx,
             main,
             wins: HashMap::new(),
@@ -182,12 +303,16 @@ pub fn run() -> Result<()> {
             cpu: Default::default(),
             net: Default::default(),
             media_tx: None,
-            weather_at: 0,
+            weather_next: 0,
+            weather_fails: 0,
             weather_busy: false,
-            cal_at: 0,
+            cal_next: 0,
+            cal_fails: 0,
             cal_busy: false,
             sys_at: 0,
             disk_at: 0,
+            disk_busy: false,
+            tray_ok: false,
             drag: None,
             accent: system_accent(),
             icon,
@@ -195,11 +320,18 @@ pub fn run() -> Result<()> {
         };
         APP.with(|a| *a.borrow_mut() = Some(app));
         with(|a| {
-            a.tray(NIM_ADD);
+            // Primero pintamos los widgets para que aparezcan en el escritorio al instante.
             let ids: Vec<u32> = a.cfg.widgets.iter().map(|w| w.id).collect();
             for id in ids {
                 a.create_window(id);
             }
+            a.sync_zorder();
+            a.tray_ok = a.tray(NIM_ADD);
+            if !a.tray_ok {
+                // Si arrancamos antes de que Explorer termine de levantar la barra de tareas, reintentamos.
+                SetTimer(a.main, TRAY_TIMER, 1000, None);
+            }
+            a.sync_media();
             a.tick();
             if first_run {
                 a.cfg.welcomed = true;
@@ -207,7 +339,9 @@ pub fn run() -> Result<()> {
                 a.balloon("AFRWIDGETS ya está en tu escritorio", "Clic derecho sobre un widget para cambiar su estética. Desde este icono añades más.");
             }
         });
-        SetWinEventHook(EVENT_SYSTEM_FOREGROUND, EVENT_SYSTEM_FOREGROUND, None, Some(foreground_hook), 0, 0, WINEVENT_OUTOFCONTEXT);
+        migrate_autostart_async();
+        SetWinEventHook(EVENT_SYSTEM_FOREGROUND, EVENT_SYSTEM_FOREGROUND, None, Some(zorder_hook), 0, 0, WINEVENT_OUTOFCONTEXT);
+        SetWinEventHook(EVENT_SYSTEM_SWITCHEND, EVENT_SYSTEM_MINIMIZEEND, None, Some(zorder_hook), 0, 0, WINEVENT_OUTOFCONTEXT);
         let mut msg = MSG::default();
         while GetMessageW(&mut msg, None, 0, 0).as_bool() {
             let _ = TranslateMessage(&msg);
@@ -300,10 +434,15 @@ impl App {
             };
             self.wins.insert(id, Win { hwnd, hits: Vec::new(), stamp: String::new(), scale: 1.0 });
             self.render(id, true);
+            sync_zorder_hwnds(&[hwnd]);
             let _ = ShowWindow(hwnd, SW_SHOWNOACTIVATE);
-            let _ = SetWindowPos(hwnd, HWND_BOTTOM, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE);
         }
         self.ensure_visible(id);
+    }
+
+    fn sync_zorder(&self) {
+        let hwnds: Vec<HWND> = self.wins.values().map(|w| w.hwnd).collect();
+        sync_zorder_hwnds(&hwnds);
     }
 
     /// Lleva el widget a una de las nueve posiciones del área de trabajo de su pantalla (sin la barra de tareas).
@@ -412,11 +551,21 @@ impl App {
         self.cfg.widgets.push(w);
         self.cfg.save();
         self.create_window(id);
+        self.sync_zorder();
         self.sync_media();
         self.tick();
     }
 
     // ---------- Datos ----------
+
+    fn fetch_disks(&mut self) {
+        if self.disk_busy {
+            return;
+        }
+        self.disk_busy = true;
+        let waker = self.waker.clone();
+        std::thread::spawn(move || waker.send(Msg::Disks(sys::disks())));
+    }
 
     fn sync_media(&mut self) {
         let want = self.has(Kind::Media);
@@ -439,7 +588,7 @@ impl App {
             return;
         }
         self.weather_busy = true;
-        self.weather_at = self.data.now.unix;
+        self.weather_next = self.data.now.unix + 30 * 60;
         let (lat, lon, waker) = (self.cfg.lat, self.cfg.lon, self.waker.clone());
         std::thread::spawn(move || waker.send(Msg::Weather(weather::fetch(lat, lon))));
     }
@@ -454,25 +603,35 @@ impl App {
             return;
         };
         self.cal_busy = true;
-        self.cal_at = self.data.now.unix;
+        self.cal_next = self.data.now.unix + 10 * 60;
         let waker = self.waker.clone();
         std::thread::spawn(move || waker.send(Msg::Calendar(google::fetch(&creds, &token))));
     }
 
     fn drain(&mut self) {
+        let mut need_schedule = false;
         while let Ok(m) = self.rx.try_recv() {
             match m {
                 Msg::Weather(r) => {
                     self.weather_busy = false;
                     match r {
                         Ok(w) => {
+                            self.weather_fails = 0;
+                            self.weather_next = self.data.now.unix + 30 * 60;
+                            self.cache.lat = self.cfg.lat;
+                            self.cache.lon = self.cfg.lon;
+                            self.cache.weather = Some(w.clone());
+                            self.cache.save();
                             self.data.weather = Some(w);
                             self.data.weather_err = None;
                         }
                         Err(e) => {
-                            self.data.weather_err = Some(e);
-                            // Reintento en 5 minutos.
-                            self.weather_at = self.data.now.unix - 25 * 60;
+                            self.weather_fails = self.weather_fails.saturating_add(1);
+                            self.weather_next = self.data.now.unix + retry_delay(self.weather_fails);
+                            if self.data.weather.is_none() {
+                                self.data.weather_err = Some(e);
+                            }
+                            need_schedule = true;
                         }
                     }
                 }
@@ -485,8 +644,11 @@ impl App {
                         self.data.lat = p.lat;
                         self.data.lon = p.lon;
                         self.data.weather = None;
+                        self.cache.weather = None;
+                        self.cache.save();
                         self.cfg.save();
                         self.weather_busy = false;
+                        self.weather_fails = 0;
                         self.fetch_weather();
                     }
                     Err(e) => ui::info("AFRWIDGETS", &format!("No he podido encontrar esa ciudad: {e}")),
@@ -495,12 +657,26 @@ impl App {
                     self.cal_busy = false;
                     match r {
                         Ok(ev) => {
+                            self.cal_fails = 0;
+                            self.cal_next = self.data.now.unix + 10 * 60;
+                            self.cache.events = ev.clone();
+                            self.cache.save();
                             self.data.events = ev;
                             self.data.cal = CalState::Ready;
                         }
                         Err(e) => {
-                            self.data.cal = CalState::Error(e);
-                            self.cal_at = self.data.now.unix - 8 * 60;
+                            if e == "REAUTH" {
+                                self.data.cal = CalState::Error(e);
+                                self.cal_next = self.data.now.unix + 10 * 60;
+                            } else {
+                                self.cal_fails = self.cal_fails.saturating_add(1);
+                                self.cal_next = self.data.now.unix + retry_delay(self.cal_fails);
+                                // Si ya tenemos eventos en caché, los mantenemos visibles mientras vuelve la red.
+                                if self.data.events.is_empty() {
+                                    self.data.cal = CalState::Error(e);
+                                }
+                                need_schedule = true;
+                            }
                         }
                     }
                 }
@@ -510,6 +686,7 @@ impl App {
                         self.cfg.save();
                         self.data.cal = CalState::Ready;
                         self.cal_busy = false;
+                        self.cal_fails = 0;
                         self.fetch_calendar();
                     }
                     Err(e) => {
@@ -518,9 +695,16 @@ impl App {
                     }
                 },
                 Msg::Media(m) => self.data.media = m,
+                Msg::Disks(d) => {
+                    self.disk_busy = false;
+                    self.data.disks = d;
+                }
             }
         }
         self.render_all(false);
+        if need_schedule {
+            self.schedule();
+        }
     }
 
     fn focus_tick(&mut self) {
@@ -579,13 +763,17 @@ impl App {
         }
         if (self.has(Kind::Disk) || self.has(Kind::Battery)) && now - self.disk_at >= 30 {
             self.disk_at = now;
-            self.data.disks = sys::disks();
-            self.data.battery = sys::battery();
+            if self.has(Kind::Disk) {
+                self.fetch_disks();
+            }
+            if self.has(Kind::Battery) {
+                self.data.battery = sys::battery();
+            }
         }
-        if (self.has(Kind::Weather) || self.has(Kind::Sky)) && now - self.weather_at >= 30 * 60 {
+        if (self.has(Kind::Weather) || self.has(Kind::Sky)) && now >= self.weather_next {
             self.fetch_weather();
         }
-        if self.has(Kind::Calendar) && now - self.cal_at >= 10 * 60 {
+        if self.has(Kind::Calendar) && now >= self.cal_next {
             self.fetch_calendar();
         }
         if self.has(Kind::Focus) {
@@ -603,6 +791,12 @@ impl App {
             let p = widgets::period(w) as i64;
             wait = wait.min(p - now % p);
         }
+        if (self.has(Kind::Weather) || self.has(Kind::Sky)) && !self.weather_busy && self.weather_next > now {
+            wait = wait.min(self.weather_next - now);
+        }
+        if self.has(Kind::Calendar) && !self.cal_busy && !self.cfg.google_token.is_empty() && self.cal_next > now {
+            wait = wait.min(self.cal_next - now);
+        }
         let ms = unsafe { GetSystemTime().wMilliseconds } as i64;
         let delay = (wait * 1000 - ms + 15).max(50) as u32;
         unsafe {
@@ -612,7 +806,7 @@ impl App {
 
     // ---------- Bandeja ----------
 
-    fn tray(&self, op: NOTIFY_ICON_MESSAGE) {
+    fn tray(&self, op: NOTIFY_ICON_MESSAGE) -> bool {
         let nid = NOTIFYICONDATAW {
             cbSize: std::mem::size_of::<NOTIFYICONDATAW>() as u32,
             hWnd: self.main,
@@ -623,9 +817,7 @@ impl App {
             szTip: wstr("AFRWIDGETS"),
             ..Default::default()
         };
-        unsafe {
-            let _ = Shell_NotifyIconW(op, &nid);
-        }
+        unsafe { Shell_NotifyIconW(op, &nid).as_bool() }
     }
 
     fn balloon(&self, title: &str, text: &str) {
@@ -700,6 +892,7 @@ impl App {
                 for id in ids {
                     self.create_window(id);
                 }
+                self.sync_zorder();
                 self.sync_media();
                 self.tick();
             }
@@ -893,10 +1086,13 @@ fn widget_cmd(id: u32, cmd: usize) {
             1403 => {
                 a.cfg.google_token.clear();
                 a.data.events.clear();
+                a.cache.events.clear();
+                a.cache.save();
                 a.data.cal = if google::creds(&a.cfg.google_client_id, &a.cfg.google_client_secret).is_some() { CalState::Disconnected } else { CalState::NoCreds };
             }
             1404 => {
                 a.cal_busy = false;
+                a.cal_fails = 0;
                 a.fetch_calendar();
             }
             1602 => a.cfg.locked = !a.cfg.locked,
@@ -911,6 +1107,7 @@ fn widget_cmd(id: u32, cmd: usize) {
                 let nid = copy.id;
                 a.cfg.widgets.push(copy);
                 a.create_window(nid);
+                a.sync_zorder();
                 a.sync_media();
             }
         }
@@ -1047,32 +1244,146 @@ fn connect_google() {
     });
 }
 
-// ---------- Procedimientos de ventana ----------
+// ---------- Orden en el escritorio y procedimientos de ventana ----------
 
-extern "system" fn foreground_hook(_: HWINEVENTHOOK, _: u32, hwnd: HWND, _: i32, _: i32, _: u32, _: u32) {
+extern "system" fn enum_workerw(hwnd: HWND, lp: LPARAM) -> BOOL {
     unsafe {
-        let mut pid = 0u32;
+        if FindWindowExW(hwnd, None, w!("SHELLDLL_DefView"), None).is_ok() {
+            *(lp.0 as *mut HWND) = hwnd;
+            return FALSE;
+        }
+        TRUE
+    }
+}
+
+/// Ventana superior que aloja el escritorio (Progman o el WorkerW con SHELLDLL_DefView).
+fn desktop_host() -> Option<HWND> {
+    unsafe {
+        let progman = FindWindowW(w!("Progman"), None).ok();
+        if let Some(p) = progman {
+            if FindWindowExW(p, None, w!("SHELLDLL_DefView"), None).is_ok() {
+                return Some(p);
+            }
+        }
+        let mut found = HWND::default();
+        let _ = EnumWindows(Some(enum_workerw), LPARAM(&mut found as *mut HWND as isize));
+        if !found.0.is_null() {
+            return Some(found);
+        }
+        progman
+    }
+}
+
+fn is_our_window(hwnd: HWND, my_pid: u32) -> bool {
+    let mut pid = 0u32;
+    unsafe {
         GetWindowThreadProcessId(hwnd, Some(&mut pid));
-        if pid == GetCurrentProcessId() {
-            return;
-        }
-        let mut buf = [0u16; 64];
-        let n = GetClassNameW(hwnd, &mut buf);
-        let class = String::from_utf16_lossy(&buf[..n.max(0) as usize]);
-        let desktop = class == "WorkerW" || class == "Progman";
-        if desktop == DESKTOP_FRONT.load(Ordering::Relaxed) {
-            return;
-        }
-        DESKTOP_FRONT.store(desktop, Ordering::Relaxed);
-        // Con el escritorio delante (Win+D), los widgets suben; al volver a una app, bajan otra vez al fondo.
-        let hwnds: Vec<HWND> = with(|a| a.wins.values().map(|w| w.hwnd).collect()).unwrap_or_default();
-        for h in hwnds {
-            if desktop {
-                let _ = SetWindowPos(h, HWND_TOPMOST, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE);
-            } else {
-                let _ = SetWindowPos(h, HWND_NOTOPMOST, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE);
+    }
+    pid == my_pid
+}
+
+fn is_cloaked(hwnd: HWND) -> bool {
+    let mut cloaked = 0u32;
+    unsafe {
+        DwmGetWindowAttribute(
+            hwnd,
+            DWMWA_CLOAKED,
+            &mut cloaked as *mut u32 as *mut _,
+            std::mem::size_of::<u32>() as u32,
+        )
+        .is_ok()
+            && cloaked != 0
+    }
+}
+
+fn is_desktop_class(hwnd: HWND) -> bool {
+    let mut buf = [0u16; 32];
+    let n = unsafe { GetClassNameW(hwnd, &mut buf) };
+    if n <= 0 {
+        return false;
+    }
+    let class = String::from_utf16_lossy(&buf[..n as usize]);
+    class == "WorkerW" || class == "Progman"
+}
+
+/// Mantiene los widgets siempre justo encima del escritorio y siempre por debajo de cualquier
+/// ventana abierta. Al hacer clic en el escritorio con apps abiertas, el escritorio sigue debajo
+/// de esas apps y los widgets también; al pulsar Win+D, el escritorio sube y los widgets suben
+/// justo encima de él (sin usar nunca HWND_TOPMOST).
+fn sync_zorder_hwnds(hwnds: &[HWND]) {
+    if hwnds.is_empty() {
+        return;
+    }
+    unsafe {
+        let my_pid = GetCurrentProcessId();
+        let Some(desk) = desktop_host() else {
+            SYNCING_Z.store(true, Ordering::Relaxed);
+            for &h in hwnds {
                 let _ = SetWindowPos(h, HWND_BOTTOM, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE);
             }
+            SYNCING_Z.store(false, Ordering::Relaxed);
+            return;
+        };
+
+        // Subimos desde `desk` en el orden Z: contamos cuántos de nuestros widgets ya están
+        // en la franja libre encima del escritorio antes de la primera ventana ajena visible.
+        let mut cur = GetWindow(desk, GW_HWNDPREV).unwrap_or_default();
+        let mut our_in_band = 0usize;
+        let mut anchor = HWND_TOP;
+        while !cur.0.is_null() {
+            if is_our_window(cur, my_pid) {
+                if hwnds.contains(&cur) {
+                    our_in_band += 1;
+                }
+            } else {
+                let ex = GetWindowLongW(cur, GWL_EXSTYLE);
+                if (ex & WS_EX_TOPMOST.0 as i32) != 0 {
+                    // Hemos llegado a la franja TOPMOST sin encontrar apps normales encima:
+                    // el escritorio está delante (Win+D).
+                    anchor = HWND_TOP;
+                    break;
+                }
+                if IsWindowVisible(cur).as_bool() && !IsIconic(cur).as_bool() && !is_cloaked(cur) && !is_desktop_class(cur) {
+                    // Primera ventana real abierta encima del escritorio: nos colocamos justo detrás.
+                    anchor = cur;
+                    break;
+                }
+            }
+            cur = GetWindow(cur, GW_HWNDPREV).unwrap_or_default();
+        }
+
+        let any_topmost = hwnds.iter().any(|&h| (GetWindowLongW(h, GWL_EXSTYLE) & WS_EX_TOPMOST.0 as i32) != 0);
+        if our_in_band == hwnds.len() && !any_topmost {
+            return;
+        }
+
+        SYNCING_Z.store(true, Ordering::Relaxed);
+        let mut after = anchor;
+        for &h in hwnds {
+            if (GetWindowLongW(h, GWL_EXSTYLE) & WS_EX_TOPMOST.0 as i32) != 0 {
+                let _ = SetWindowPos(h, HWND_NOTOPMOST, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE);
+            }
+            if SetWindowPos(h, after, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE).is_err() {
+                let _ = SetWindowPos(h, HWND_BOTTOM, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE);
+            }
+            after = h;
+        }
+        SYNCING_Z.store(false, Ordering::Relaxed);
+    }
+}
+
+extern "system" fn zorder_hook(_: HWINEVENTHOOK, _: u32, hwnd: HWND, _: i32, _: i32, _: u32, _: u32) {
+    unsafe {
+        if !hwnd.0.is_null() && is_our_window(hwnd, GetCurrentProcessId()) {
+            return;
+        }
+        let main = with(|a| {
+            a.sync_zorder();
+            a.main
+        });
+        if let Some(m) = main {
+            // Segunda pasada breve por si Explorer termina de reordenar el escritorio (Win+D) unos ms después.
+            SetTimer(m, ZORDER_TIMER, 120, None);
         }
     }
 }
@@ -1081,10 +1392,32 @@ extern "system" fn main_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LR
     unsafe {
         match msg {
             WM_TIMER => {
-                let _ = KillTimer(hwnd, TIMER);
-                if with(|a| a.tick()).is_none() {
-                    // Estado ocupado por un menú: reintenta enseguida.
-                    SetTimer(hwnd, TIMER, 500, None);
+                match wp.0 {
+                    TIMER => {
+                        let _ = KillTimer(hwnd, TIMER);
+                        if with(|a| a.tick()).is_none() {
+                            // Estado ocupado por un menú: reintenta enseguida.
+                            SetTimer(hwnd, TIMER, 500, None);
+                        }
+                    }
+                    ZORDER_TIMER => {
+                        let _ = KillTimer(hwnd, ZORDER_TIMER);
+                        with(|a| a.sync_zorder());
+                    }
+                    TRAY_TIMER => {
+                        let done = with(|a| {
+                            if !a.tray_ok {
+                                a.tray_ok = a.tray(NIM_ADD);
+                            }
+                            a.sync_zorder();
+                            a.tray_ok
+                        })
+                        .unwrap_or(false);
+                        if done {
+                            let _ = KillTimer(hwnd, TRAY_TIMER);
+                        }
+                    }
+                    _ => {}
                 }
                 LRESULT(0)
             }
@@ -1134,7 +1467,10 @@ extern "system" fn main_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LR
             _ => {
                 let tb = with(|a| a.taskbar_msg).unwrap_or(0);
                 if tb != 0 && msg == tb {
-                    with(|a| a.tray(NIM_ADD));
+                    with(|a| {
+                        a.tray_ok = a.tray(NIM_ADD);
+                        a.sync_zorder();
+                    });
                     return LRESULT(0);
                 }
                 DefWindowProcW(hwnd, msg, wp, lp)
@@ -1155,10 +1491,9 @@ extern "system" fn widget_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> 
         match msg {
             WM_MOUSEACTIVATE => LRESULT(MA_NOACTIVATE as isize),
             WM_WINDOWPOSCHANGING => {
-                if !DESKTOP_FRONT.load(Ordering::Relaxed) {
+                if !SYNCING_Z.load(Ordering::Relaxed) {
                     let pos = &mut *(lp.0 as *mut WINDOWPOS);
-                    pos.hwndInsertAfter = HWND_BOTTOM;
-                    pos.flags &= !SWP_NOZORDER;
+                    pos.flags |= SWP_NOZORDER;
                 }
                 LRESULT(0)
             }

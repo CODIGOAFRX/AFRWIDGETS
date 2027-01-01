@@ -38,7 +38,7 @@ for ($i = 0; $i -lt 5; $i++) {
     --set-version-string "ProductName" "AFRWIDGETS" `
     --set-version-string "FileDescription" "AFRWIDGETS · widgets de escritorio" `
     --set-version-string "CompanyName" "Pedro Gómez" `
-    --set-version-string "LegalCopyright" "© 2026 Pedro Gómez · MIT"
+    --set-version-string "LegalCopyright" "© 2027 Pedro Gómez · MIT"
   if ($LASTEXITCODE -eq 0) { break }
 }
 if ($LASTEXITCODE -ne 0) { throw "rcedit ha fallado" }
